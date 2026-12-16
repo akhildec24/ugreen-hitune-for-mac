@@ -43,7 +43,7 @@ cd UgreenEQ
   and can ask again after a rebuild because the ad-hoc signature changes.
 - It is not notarised. See [Signing notes](#signing-notes).
 - A headless self-test of the command queue is built in:
-  `UgreenEQ.app/Contents/MacOS/UgreenEQ --selftest` from the `UgreenEQ` folder (changes the EQ preset briefly, then restores it). `--batterytest` runs the startup path headless and prints the battery level it reads.
+  `UgreenEQ.app/Contents/MacOS/UgreenEQ --selftest` from the `UgreenEQ` folder (clicks a sound preset and a noise mode in quick succession, fails if the panel shows anything but the last click, then restores them). `--batterytest` runs the startup path headless and prints the battery level it reads.
 
 ## How it works
 
@@ -57,8 +57,9 @@ Two layers (all in `main.swift`):
   (`AE00`/`AE01`/`AE02`, GetSystemInfo attribute 0). Read-only, no pairing. It connects **before** the
   classic channel opens, because the chip stops advertising over BLE while the classic channel is in use.
   If the level cannot be read, the app hides the battery instead of showing a wrong number.
-- **`Model` + SwiftUI views** — an `ObservableObject` the panel binds to. Clicks update the tile
-  immediately (optimistic update) and the real state from the headphones' reply overwrites it.
+- **`Model` + SwiftUI views** — an `ObservableObject` the panel binds to. `Headphones.state` is the last
+  state the headphones reported with every change they have not reported yet applied on top, so a click shows
+  on its tile at once and a reply to an earlier command cannot flip the tile back.
 
 The window is an `NSPopover` hosting the SwiftUI panel, opened from an `NSStatusItem`.
 
@@ -135,6 +136,11 @@ nested run loop on the main thread. Two problems followed:
 Fix: keep the channel open and drive it with an asynchronous command queue (no blocking waits, ordered,
 reply-matched). Measured afterwards: refresh 14–31 ms, preset change 46–87 ms, and three clicks 50 ms apart
 all applied in order.
+
+A later bug was **flicker**. The panel showed a click at once, but every reply from the headphones replaced it
+with the last reported state, which lacked the click until the next status reply, so each click flashed the old
+tile for 50–300 ms. Now nothing overwrites a click: the panel shows the reported state with every pending change
+applied on top, and a status reply drops only the changes sent before it was requested.
 
 ## Signing notes
 
