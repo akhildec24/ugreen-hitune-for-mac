@@ -71,15 +71,26 @@ struct Profile: Codable { var name: String; var eq: UInt8; var anc: UInt8 }
 func eqLabel(_ code: UInt8) -> String { eqPresets.first { $0.code == code }?.name ?? "?" }
 func ancRawForCurrent(_ raw: UInt8) -> UInt8 { ancModes.first { $0.name == ancName(raw) }?.raw ?? 0xD1 }
 
+typealias Change = (inout HPState) -> Void
+
 final class Headphones: NSObject, IOBluetoothRFCOMMChannelDelegate {
-    private(set) var state: HPState?
+    /// The last state the headphones reported, with every change they have not reported yet applied on top.
+    var state: HPState? {
+        guard var s = reported else { return nil }
+        for change in sent + queue.compactMap(\.change) { change(&s) }
+        return s
+    }
     var onChange: (() -> Void)?
 
+    private struct Request { let bytes: [UInt8]; var change: Change? = nil }
+    private let status = Request(bytes: packet(4, [0]))
+    private var reported: HPState?
+    private var sent: [Change] = []
     private var buf = [UInt8]()
     private var channel: IOBluetoothRFCOMMChannel?
     private var opening = false
-    private var queue: [[UInt8]] = []
-    private var inflight: [UInt8]?
+    private var queue: [Request] = []
+    private var inflight: Request?
     private var attempts = 0
     private var timeout: Timer?
 
@@ -90,29 +101,39 @@ final class Headphones: NSObject, IOBluetoothRFCOMMChannelDelegate {
     var isConnected: Bool { device()?.isConnected() ?? false }
 
     // MARK: public API (never blocks; commands are queued and sent one at a time)
-    func refresh() { enqueue([packet(4, [0])], onlyIfIdle: true) }
-    func setEQ(_ code: UInt8) { enqueue([packet(5, [code]), packet(4, [0])]) }
-    func setANC(_ raw: UInt8) { enqueue([packet(9, [raw]), packet(4, [0])]) }
-    func setToggle(_ cmd: UInt8, _ on: Bool) { enqueue([packet(cmd, [on ? 1 : 0]), packet(4, [0])]) }
-    func apply(_ p: Profile) { enqueue([packet(5, [p.eq]), packet(9, [p.anc]), packet(4, [0])]) }
+    func refresh() { enqueue([status], onlyIfIdle: true) }
+    func setEQ(_ code: UInt8) { enqueue([Request(bytes: packet(5, [code])) { $0.eq = code }, status]) }
+    func setANC(_ raw: UInt8) { enqueue([Request(bytes: packet(9, [raw])) { $0.anc = raw }, status]) }
+    func setToggle(_ cmd: UInt8, _ key: WritableKeyPath<HPState, Bool>, _ on: Bool) {
+        enqueue([Request(bytes: packet(cmd, [on ? 1 : 0])) { s in
+            s[keyPath: key] = on
+            if cmd == 11 && on { s.game = false; s.dual = false }   // Hi-Q decoding turns game mode and dual connect off
+        }, status])
+    }
+    func apply(_ p: Profile) {
+        enqueue([Request(bytes: packet(5, [p.eq])) { $0.eq = p.eq }, Request(bytes: packet(9, [p.anc])) { $0.anc = p.anc }, status])
+    }
 
     // MARK: queue
-    private func enqueue(_ ps: [[UInt8]], onlyIfIdle: Bool = false) {
+    private func enqueue(_ rs: [Request], onlyIfIdle: Bool = false) {
         guard isConnected else { fail(); return }
         if onlyIfIdle && (!queue.isEmpty || inflight != nil) { return }
-        queue += ps
+        queue += rs
+        onChange?()
         pump()
     }
 
     private func pump() {
         guard inflight == nil, !queue.isEmpty else { return }
         guard let c = channel, c.isOpen() else { openAsync(); return }
-        inflight = queue.removeFirst(); attempts = 0
+        let r = queue.removeFirst()
+        if let change = r.change { sent.append(change) }
+        inflight = r; attempts = 0
         send()
     }
 
     private func send() {
-        guard let c = channel, var p = inflight else { return }
+        guard let c = channel, var p = inflight?.bytes else { return }
         if c.writeSync(&p, length: UInt16(p.count)) != kIOReturnSuccess { fail(); return }
         timeout?.invalidate()
         let t = Timer(timeInterval: attempts == 0 ? 0.6 : 1.0, repeats: false) { [weak self] _ in self?.timedOut() }
@@ -125,7 +146,7 @@ final class Headphones: NSObject, IOBluetoothRFCOMMChannelDelegate {
     /// Give up on everything pending and drop the channel; the next command reconnects.
     private func fail() {
         timeout?.invalidate(); timeout = nil
-        inflight = nil; queue.removeAll(); opening = false
+        inflight = nil; queue.removeAll(); sent.removeAll(); opening = false
         let c = channel; channel = nil; c?.close()
         onChange?()
     }
@@ -163,16 +184,18 @@ final class Headphones: NSObject, IOBluetoothRFCOMMChannelDelegate {
             if buf.count < 8 + len { break }
             let cmd = buf[3], pl = Array(buf[6..<(6 + len)])
             buf.removeFirst(8 + len)
+            let isReply = inflight?.bytes[3] == cmd
             if cmd == 4, pl.count > 4 {
                 var st = HPState(battery: Int(pl[0]), anc: pl[3], eq: pl[4])
                 if pl.count > 5 { st.dual = pl[5] == 1 }
                 if pl.count > 6 { st.game = pl[6] == 1 }
                 if pl.count > 7 { st.hq = pl[7] == 1 }
                 if pl.count > 20 { st.spatial = pl[20] == 1 }
-                state = st
+                reported = st
+                if isReply { sent.removeAll() }     // a status reply covers every change sent before it was asked for
             }
             changed = true
-            if let p = inflight, p[3] == cmd {      // reply to the packet we are waiting for
+            if isReply {
                 timeout?.invalidate(); timeout = nil
                 inflight = nil; attempts = 0
             }
@@ -302,16 +325,14 @@ final class Model: ObservableObject {
         if batteryLevel == nil || Date().timeIntervalSince(lastBattery) > 120 { lastBattery = Date(); battery.request() }   // retry until we have a level, then at most every 2 min
     }
 
-    func setEQ(_ c: UInt8) { state?.eq = c; hp.setEQ(c) }
-    func setANC(_ r: UInt8) { state?.anc = r; hp.setANC(r) }
+    func setEQ(_ c: UInt8) { hp.setEQ(c) }
+    func setANC(_ r: UInt8) { hp.setANC(r) }
     func toggle(_ i: Int) {
         guard let s = state else { return }
-        let f = features[i]; let new = !s[keyPath: f.key]
-        state?[keyPath: f.key] = new
-        if f.cmd == 11 && new { state?.game = false; state?.dual = false }
-        hp.setToggle(f.cmd, new)
+        let f = features[i]
+        hp.setToggle(f.cmd, f.key, !s[keyPath: f.key])
     }
-    func apply(_ p: Profile) { state?.eq = p.eq; state?.anc = p.anc; hp.apply(p) }
+    func apply(_ p: Profile) { hp.apply(p) }
     func saveProfile(_ name: String) {
         guard let s = state, !name.isEmpty else { return }
         profiles.removeAll { $0.name == name }
@@ -496,21 +517,34 @@ if CommandLine.arguments.contains("--batterytest") {   // headless: run the app'
     RunLoop.main.run(until: Date().addingTimeInterval(32)); exit(0)
 }
 
-if CommandLine.arguments.contains("--selftest") {
-    let hp = Headphones()
+if CommandLine.arguments.contains("--selftest") {   // clicks tiles through the panel's model; every state the panel shows afterwards must be the last click
+    let m = Model()
     let t0 = Date()
     func ms() -> Int { Int(Date().timeIntervalSince(t0) * 1000) }
-    var original: UInt8?
-    hp.onChange = { print("  [\(ms()) ms] state eq=\(hp.state.map { eqLabel($0.eq) } ?? "nil")") }
-    hp.refresh()
+    func label(_ s: HPState?) -> String { s.map { "\(eqLabel($0.eq)) / \(ancName($0.anc))" } ?? "nil" }
+    var shown: [String] = []
+    let watch = m.$state.sink { s in shown.append(label(s)); print("  [\(ms()) ms] panel shows \(label(s))") }
+    var original: HPState?
+    var expected = ""
     func at(_ s: Double, _ f: @escaping () -> Void) { RunLoop.main.add(Timer(timeInterval: s, repeats: false) { _ in f() }, forMode: .common) }
-    at(1.0) { original = hp.state?.eq; print("[\(ms()) ms] click Pop"); hp.setEQ(3) }
-    at(1.05) { print("[\(ms()) ms] click Noise Off immediately after"); hp.setANC(0xD0) }
-    at(1.1) { print("[\(ms()) ms] click Jazz immediately after"); hp.setEQ(1) }
-    at(3.0) { print("[\(ms()) ms] FINAL eq=\(hp.state.map { eqLabel($0.eq) } ?? "nil") (expected Jazz)"); if let o = original { hp.setEQ(o) } }
-    at(4.0) { print("[\(ms()) ms] restored eq=\(hp.state.map { eqLabel($0.eq) } ?? "nil")"); exit(0) }
-    RunLoop.main.run(until: Date().addingTimeInterval(8))
-    exit(0)
+    m.refresh()
+    at(9.0) {
+        guard let s = m.state else { print("FAIL: no state from the headphones"); exit(1) }
+        original = s
+        let anc: UInt8 = ancName(s.anc) == "Off" ? 0xC1 : 0xD0
+        expected = label(HPState(battery: 0, anc: anc, eq: 1))
+        print("[\(ms()) ms] click Pop, noise \(ancName(anc)), Jazz in a row")
+        m.setEQ(3); m.setANC(anc); m.setEQ(1)
+        shown.removeAll()
+    }
+    at(12.0) {
+        let wrong = shown.filter { $0 != expected }
+        print(wrong.isEmpty ? "PASS: the panel showed only \(expected)" : "FAIL: expected only \(expected), the panel also showed \(wrong)")
+        if let o = original { m.setEQ(o.eq); m.setANC(ancRawForCurrent(o.anc)) }
+        at(2.0) { print("[\(ms()) ms] restored \(label(m.state))"); _ = watch; exit(wrong.isEmpty ? 0 : 1) }
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(20))
+    exit(1)
 }
 
 let app = NSApplication.shared
